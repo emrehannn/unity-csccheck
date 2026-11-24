@@ -1,124 +1,170 @@
 # unity-csccheck
 
 Offline, per-assembly C# compile check for Unity projects. **Never launches Unity, never
-touches `Temp/UnityLockfile`** — so it works while the editor is open, during Play mode, and
-in parallel with other agents writing files.
+touches `Temp/UnityLockfile`**, and writes nothing into the project. It works while the Editor is
+open, during Play mode, and alongside other agents writing files.
 
 ```
-$ unity-csccheck ~/Projects/x
-unity-csccheck 1.0.0  ·  /home/emre/Projects/x
-  unity   /home/emre/Unity/Hub/Editor/6000.5.3f1/Editor
-  scope   assets — 5 of 5 assemblies, 57 sources
-  note    42 source(s) found on disk but not in any csproj (Unity has not regenerated them) — included anyway
+$ unity-csccheck ~/Projects/mygame
+unity-csccheck 2.0.0  ·  /home/me/Projects/mygame
+  unity   /home/me/Unity/Hub/Editor/6000.6.0f1/Editor
+  csc     Roslyn of .NET SDK 8.0.318, analyzers: all
+  scope   assets, editor — 7 of 52 assemblies, 255 sources
 
-  OK    Assembly-CSharp            1 files   0.68s
-  OK    Assembly-CSharp-Editor     1 files   0.92s
-  OK    Game.Editor                2 files   0.98s
-  OK    Game.Runtime              46 files   0.92s
-  OK    Game.Tests.EditMode        7 files   0.85s
+  OK    Game                     176 files   2.41s
+  OK    Game.Editor               31 files   1.10s
+  ...
 
-  5 assemblies · 5 ok · 0 failed · 0 warnings · 3.5s
-COMPILE OK
+  7 assemblies · 7 ok · 0 failed · 15 warnings · 3.2s
+COMPILE: ok (editor) errors=0 warnings=15 3.2s
 ```
 
 ## Why
 
-An open Unity editor holds `Temp/UnityLockfile`, and *every* `-batchmode` invocation fails
-against it — a hard lock, not a race. So there is no way to ask "does my C# compile?" at
-exactly the moment you need to. This tool compiles each assembly with Unity's own bundled
-Roslyn (`MonoBleedingEdge/lib/mono/4.5/csc.exe`) against Unity's own reference assemblies.
+An open Unity Editor holds `Temp/UnityLockfile`, and *every* `-batchmode` run fails against
+it: a hard lock, not a race. So you can't ask "does my C# compile?" at the moment you most
+need to. This tool compiles each assembly with the Roslyn bundled in your Unity install,
+against Unity's own reference assemblies, with Unity's own analyzers and source generators.
 
-It checks **compilation only**. Asset import, prefab wiring and test runs still need the
-editor.
+It checks **compilation only**. Asset import, prefab wiring and test runs still need the Editor.
 
 ## Install
 
 Requires Python 3.8+ (standard library only) and a Unity install. Runs entirely offline.
 
 ```bash
-git clone <this repo> ~/Projects/unity-csccheck
+git clone https://github.com/emrehannn/unity-csccheck ~/Projects/unity-csccheck
 ln -s ~/Projects/unity-csccheck/unity-csccheck ~/.local/bin/unity-csccheck
 ```
 
 ## Usage
 
 ```bash
-unity-csccheck /path/to/UnityProject      # every assembly the project owns
-unity-csccheck                             # ... found by walking up from the cwd
-unity-csccheck . -a Game.Runtime           # one assembly
-unity-csccheck . Assets/Game/Foo.cs        # the assembly that owns this file
-unity-csccheck . --list                    # what would be compiled, and from where
-unity-csccheck . --scope all               # include Library/PackageCache assemblies
-unity-csccheck . -q                        # failures and summary only
+unity-csccheck /path/to/UnityProject       # every assembly with sources under Assets/
+unity-csccheck                              # ... found by walking up from the cwd
+unity-csccheck . -a Game                    # one assembly (repeatable)
+unity-csccheck . Assets/Game/Foo.cs         # the assembly that owns this file
+unity-csccheck . --player                   # runtime assemblies as a player build sees them
+unity-csccheck . --extra /scratch/Tool.cs   # type-check a file that is not in the project
+unity-csccheck . --warn 'Assets/Game/'      # also print warnings matching a regex
+unity-csccheck . --all-warnings             # print every warning (default: count only)
+unity-csccheck . --log /scratch/cs.log      # full output, every warning, to a file
+unity-csccheck . --list                     # what would be compiled, and from where
+unity-csccheck . --scope all                # include Library/PackageCache assemblies
+unity-csccheck . -q                         # failures and summary only
 UNITY_ROOT=/path/to/Editor unity-csccheck . # override the editor location
 ```
 
-A single `.cs` file cannot be type-checked on its own, so `--file` mode compiles the whole
-assembly that owns it — still under a second for most assemblies.
+Every error is printed. The last line is always
+`COMPILE: ok|errors (editor|player) errors=N warnings=M <seconds>s`.
 
 **Exit codes:** `0` clean · `1` compile errors · `2` tool/setup problem.
 
+### `--player`
+
+Compiles the runtime assemblies (every assembly without `UNITY_EDITOR_ONLY_COMPILATION`) with
+the `UNITY_EDITOR*` defines removed and every editor assembly (`UnityEditor*`, `*.Editor*`,
+`*-Editor`) dropped from the references. That's how a player build sees them, so it catches
+editor API used in runtime code without an `#if UNITY_EDITOR` guard. Unity itself only reports
+those when a player build fails. Editor mode can't catch them, because Unity's generated csproj
+for a runtime assembly references UnityEditor on purpose.
+
+It still uses the editor csproj's reference set, so a package that swaps assemblies per
+platform can produce false errors. Example: a Purchasing csproj references a `SecurityStub` in
+place of `Unity.Purchasing.Security`.
+
+### `--extra FILE.cs`
+
+Adds a file that is **not** in the project to one assembly, so scaffolds and helpers can be
+type-checked before they are copied under `Assets/` (a `.cs` write there makes the open Editor
+recompile). The host is the selected editor assembly (a runtime one with `--player`) that
+depends on the most other selected assemblies; `--extra-into NAME` picks another. Warnings in
+extra files are always printed.
+
 ## How it works
+
+### The compiler
+
+Unity 6 compiles with the Roslyn of its bundled .NET SDK:
+`Data/DotNetSdk/sdk/<v>/Roslyn/bincore/csc.dll`, run by `Data/DotNetSdk/dotnet`. The tool
+uses the newest one it finds there. The `csc.exe` under `MonoBleedingEdge` is a 2020 Roslyn
+(3.7). It rejects C# 9 (`static` lambdas, for example) with errors Unity never shows, and is
+only the fallback for editors without a .NET SDK. `CSCCHECK_CSC=/path/to/csc.dll` overrides.
 
 ### The csproj files are the reference model
 
-Unity's generated `*.csproj` record, per assembly, the exact reference set, `DefineConstants`,
-`LangVersion` and `AllowUnsafeBlocks` that Unity itself compiles with. The tool replays them:
+Unity's generated `*.csproj` files record, per assembly, the exact references, defines,
+`LangVersion`, unsafe flag and analyzers that Unity compiles with. The tool replays them:
 
 | csproj element | used as |
 |---|---|
-| `<Compile Include>` | sources (union'd with on-disk discovery, see below) |
+| `<Compile Include>` | sources (merged with on-disk discovery, see below) |
 | `<HintPath>` | direct assembly references |
 | `<ProjectReference>` | resolved to `Library/ScriptAssemblies/<Name>.dll` |
+| `<Analyzer Include>` | `-analyzer:`: Roslyn analyzers **and source generators** |
 | `<DefineConstants>` `<LangVersion>` `<AllowUnsafeBlocks>` `<NoWarn>` | compiler flags |
 
-`<ProjectReference>` resolution is not optional. On a DOTS project, Entities/Rukhanka come in
-as `<ProjectReference>` to sibling `.csproj` files, **not** as `<HintPath>` — miss them and you
-get ~370 phantom errors.
+`<ProjectReference>` resolution is required. On a DOTS project, Entities and similar packages
+come in as `<ProjectReference>` to sibling `.csproj` files, **not** as `<HintPath>`. Miss them
+and you get ~370 false errors.
+
+Analyzers are required too. Entities reports real errors through them: a missing `partial`
+on an `IJobEntity` (EA0007), or a blob struct copied by value instead of taken by `ref` (EA0001).
+Plain `csc` accepts both, and Unity's compile rejects both. They also cost most of the time
+on a DOTS project. `--no-analyzers` skips them and runs several times faster, but misses those
+errors. csc's own `-skipanalyzers` still runs the generators, yet misses both errors above.
+
+Generated sources stay in memory. The generators get no project path, so they write nothing
+under `Temp/`.
 
 ### One flat reference set cannot serve a whole project
 
-This is why the tool is per-assembly rather than one big `csc` call:
+That's why the tool compiles per assembly rather than in one big `csc` call:
 
-- A netstandard2.1 runtime assembly needs `Data/NetStandard/ref/2.1.0/netstandard.dll`, or
-  the **default interface members** that `Unity.Entities`' `ISystem` uses fail with **CS8702**.
+- A netstandard2.1 runtime assembly needs `Data/NetStandard/ref/2.1.0/netstandard.dll`.
+  Without it, the **default interface members** that `Unity.Entities`' `ISystem` uses fail
+  with **CS8702**.
 - A net472 NUnit test assembly needs `UnityReferenceAssemblies/unity-4.8-api/mscorlib.dll`,
   and hits **CS0433** (`HashSet<T> exists in both System.Collections and netstandard`) the
   moment netstandard 2.1 is put in front of it.
 
-Both are true at once in the same project. Unity already solved this per assembly; the csproj
-files are that solution written down.
+Both happen in the same project. Unity already solved this per assembly; the csproj files
+are that solution written down.
+
+Compiling per assembly also catches **assembly-boundary violations**: code using a type from
+an assembly its `.asmdef` does not reference.
 
 ### But the csproj files go stale
 
-They are regenerated on Unity's import, which cannot happen while the editor is busy or
-closed — i.e. exactly when this tool is used. In one measured case 42 of a project's 57
-sources were invisible to the csproj list. So source membership is **recomputed from disk**
+Unity regenerates them on import, which can't happen while the Editor is busy or closed,
+and that is exactly when this tool is used. In one measured case, 42 of a project's 57
+sources were missing from the csproj list. So the tool recomputes source membership from disk
 using Unity's own rules:
 
-1. nearest ancestor directory holding an `.asmdef` wins; an `.asmref` joins the assembly it
-   points at (GUID form resolved against `Library/PackageCache`);
-2. otherwise `Assembly-CSharp`, or `Assembly-CSharp-Editor` when any directory on the path is
-   named `Editor`;
-3. `Assets/Plugins`, `Assets/Standard Assets`, `Assets/Pro Standard Assets` are the legacy
-   first-pass roots;
-4. directories that are hidden, end in `~`, or are named `cvs` are ignored.
+1. The nearest ancestor directory holding an `.asmdef` wins. An `.asmref` joins the assembly
+   it points at (GUID form resolved against `Library/PackageCache`).
+2. Otherwise the file goes to `Assembly-CSharp`, or to `Assembly-CSharp-Editor` when any
+   directory on its path is named `Editor`.
+3. `Assets/Plugins`, `Assets/Standard Assets` and `Assets/Pro Standard Assets` are the legacy
+   first-pass roots.
+4. Directories that are hidden, end in `~`, or are named `cvs` are ignored.
 
-A brand-new `.asmdef` with no csproj yet borrows `Assembly-CSharp`'s reference set, and says so.
+A brand-new `.asmdef` with no csproj yet borrows `Assembly-CSharp`'s reference set, and the
+report says so.
 
 ### Dependency order
 
-Assemblies are compiled in dependency waves, and a reference to
+Assemblies are compiled in dependency waves. A reference to
 `Library/ScriptAssemblies/<X>.dll` is redirected to **this run's freshly built `X.dll`** when X
-is also being compiled. Without that, an assembly that depends on one you just edited is
-type-checked against Unity's last compile — the stale state being worked around. If a
+is also being compiled. Otherwise an assembly that depends on one you just edited would be
+checked against Unity's last compile, which is the stale state this tool works around. If a
 dependency fails, its dependents fall back to Unity's prebuilt DLL and the report says so.
 
 ## Suppressed diagnostics
 
-Known noise is passed to `csc` as `-nowarn:`, which by construction can only suppress
-**warnings** — the compiler will not silence an error this way, so nothing here can hide a
-real failure. `--no-suppress` turns it off.
+Known noise is passed to `csc` as `-nowarn:`, which can only suppress **warnings**; the
+compiler won't silence an error this way, so nothing here can hide a real failure.
+`--no-suppress` turns it off.
 
 | code | why |
 |---|---|
@@ -127,31 +173,25 @@ real failure. `--no-suppress` turns it off.
 | CS1701, CS1702 | assembly-version unification chatter |
 | CS8632 | nullable annotations in a non-nullable context |
 
-## Limitations — measured, not guessed
+## Limitations (measured)
 
-- **Roslyn source generators / analyzers are not run.** Harmless for game code: DOTS
-  `SystemAPI` / `IJobEntity` / `ISystem` usage in `Assets/` compiles clean without them. It is
-  fatal for the *package sources themselves* — at `--scope all`, `Unity.Entities` fails with
-  CS0172/CS0173 in `EntityCommandBuffer.cs`, because those files genuinely need
-  `Unity.Properties.SourceGenerator`. This is why the default scope is `assets`: package code
-  is already compiled in `Library/ScriptAssemblies`, and there is no reason to rebuild it.
-- **An unguarded `using UnityEditor;` in a runtime assembly is NOT caught.** Unity's own
-  generated csproj for a runtime `.asmdef` carries 67 UnityEditor references, because
-  editor-time compilation has to accept `#if UNITY_EDITOR` code. Unity itself only rejects it
-  at player-build time. Replaying the csproj faithfully inherits that leniency; catching it
-  would need a separate player-profile compile.
-- **Requires `Library/ScriptAssemblies/` and the `*.csproj` files to exist** — the project must
-  have been opened in Unity at least once. The tool fails with exit 2 and a clear message
-  otherwise.
-- Compiles for the editor profile only (the defines Unity recorded); it does not check other
-  build targets.
+- **Requires `Library/ScriptAssemblies/` and the `*.csproj` files to exist**, so the project
+  must have been opened in Unity at least once. Otherwise the tool exits 2 with a clear message.
+  After a package or `.asmdef` change, those DLLs are stale until Unity has compiled once.
+- **Package sources are not compiled** at the default scope: they are referenced as Unity's
+  compiled DLLs. `--scope all` compiles them as well.
+- Compiles with the defines Unity recorded for the editor; `--player` removes the editor ones
+  but does not switch build target (no `UNITY_ANDROID` ↔ `UNITY_IOS`).
 
-## Verified against
+## Verified against (Unity 6000.6, Linux)
 
-| project | assemblies | sources | wall |
+| project | editor | player | before v2 (`dotnet build` of generated csproj) |
 |---|---|---|---|
-| `synesthesia` (HDRP, 3 asmdefs + Assembly-CSharp) | 5 | 57 | 3.6 s |
-| `walkin` (DOTS: Entities 6.5, Rukhanka, CFXR) | 8 | 291 | 4.0 s |
+| URP mobile game, 2 asmdefs, C# 9 | 3.2 s | 2.4 s | 13 s / 4 s |
+| HDRP game, 7 assemblies | 6.0 s | 4.0 s | 14 s / 8 s |
+| DOTS mobile game (Entities, 13 assemblies, 750-file main assembly) | 11.3 s | 8.3 s | 16 s / 8 s |
 
-Both `COMPILE OK`, exit 0. Negative test in each — a real syntax error in a scratch file is
-reported with file/line and exits 1.
+Every run reported the same errors as a full `dotnet build` of the same csproj files. The DOTS
+project was also tested with known-bad files: a syntax error, a missing `partial` on an
+`IJobEntity` (EA0007), a blob copy (EA0001), and an unguarded `UnityEditor` call under
+`--player`. Each one is reported with its file and line, and the tool exits 1.

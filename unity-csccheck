@@ -9,8 +9,9 @@ WHY THIS EXISTS
     need it (during Play mode, or while several agents write files in parallel).
 
     This tool never launches Unity and never touches the lockfile. It compiles
-    each assembly with Unity's own bundled Roslyn (mono `csc.exe`) using the
-    exact reference set, defines, langversion and unsafe flag that Unity itself
+    each assembly with the Roslyn Unity itself compiles with (the bundled .NET
+    SDK's csc.dll; see find_compiler) using the exact reference set, defines,
+    langversion, unsafe flag, analyzers and source generators that Unity
     recorded in the generated `*.csproj`.
 
 WHY PER-ASSEMBLY
@@ -29,14 +30,12 @@ WHY PER-ASSEMBLY
     fails the moment Unity compiles the real graph. Here it fails immediately,
     in the assembly that owns it.
 
-    What it does NOT catch, contrary to a common assumption: an unguarded
-    `using UnityEditor;` in a runtime assembly. Measured, not assumed — Unity's
-    own generated csproj for a *runtime* asmdef carries 67 UnityEditor
-    references, because editor-time compilation has to accept `#if UNITY_EDITOR`
-    code. Unity itself only rejects that at player-build time, when UnityEditor
-    is stripped. Replaying the csproj faithfully means inheriting that leniency.
-    Catching it would need a separate player-profile compile, which this tool
-    does not do.
+    What the default (editor) mode does NOT catch: an unguarded
+    `using UnityEditor;` in a runtime assembly. Unity's own generated csproj for
+    a *runtime* asmdef carries the UnityEditor references, because editor-time
+    compilation has to accept `#if UNITY_EDITOR` code; Unity only rejects it at
+    player-build time. `--player` is that player-profile compile: runtime
+    assemblies, no UNITY_EDITOR* defines, no editor assemblies referenced.
 
 REQUIREMENTS
     - Unity installed (auto-detected from the csproj HintPaths; `UNITY_ROOT` overrides).
@@ -65,7 +64,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 # ---------------------------------------------------------------------------
 # Known-noise diagnostics.
@@ -118,6 +117,8 @@ class Assembly:
         self.missing_sources: list[str] = []
         self.hint_paths: list[str] = []
         self.project_refs: list[str] = []
+        self.analyzers: list[str] = []
+        self.extra_sources: list[Path] = []
         self.added_from_disk = 0
         self.borrowed_from: "str | None" = None
         self._parse()
@@ -146,11 +147,8 @@ class Assembly:
             elif t == "DefineConstants" and el.text:
                 self.defines = [d for d in el.text.strip().split(";") if d]
             elif t == "NoWarn" and el.text:
-                self.nowarn = [
-                    # csc wants bare numbers or full codes; Unity mixes in
-                    # analyzer ids like USG0001 which csc rejects outright.
-                    n for n in el.text.strip().split(";") if n and n[0].isdigit()
-                ]
+                # Bare numbers and analyzer ids alike (USG0001): Roslyn 4 takes both.
+                self.nowarn = [n.strip() for n in el.text.strip().split(";") if n.strip()]
             elif t == "Compile":
                 inc = el.get("Include")
                 if inc:
@@ -168,6 +166,12 @@ class Assembly:
                 inc = el.get("Include")
                 if inc:
                     self.project_refs.append(Path(inc.replace("\\", "/")).stem)
+            elif t == "Analyzer":
+                # Roslyn analyzers and source generators (Entities' IJobEntity /
+                # SystemAPI codegen, Unity.Properties, UIToolkit bindings...).
+                inc = el.get("Include")
+                if inc:
+                    self.analyzers.append(inc.replace("\\", "/"))
 
     # -- classification -----------------------------------------------------
 
@@ -455,8 +459,12 @@ def build_references(
     recorded_root: "Path | None",
     outdir: Path,
     fresh: set[str],
-) -> tuple[list[Path], list[str]]:
+    player: bool = False,
+) -> tuple[list[Path], list[str], list[str], list[Path]]:
     """Exact per-assembly reference set: csproj HintPaths + resolved ProjectReferences.
+
+    Returns (references, missing-reference warnings, important notes, analyzers).
+    With player=True every editor assembly is dropped from the set (see is_editor_ref).
 
     Any reference that resolves to Library/ScriptAssemblies/<X>.dll for an X we
     are compiling ourselves is redirected to our own fresh output. Without this,
@@ -493,21 +501,47 @@ def build_references(
         refs.append(p)
 
     remap = recorded_root is not None and str(recorded_root) != str(unity_root)
-    for h in asm.hint_paths:
+
+    def resolve(h: str) -> Path:
         raw = h.replace("\\", "/")
         if remap and raw.startswith(str(recorded_root) + "/"):
             raw = str(unity_root) + raw[len(str(recorded_root)) :]
         p = Path(raw)
-        add(p if p.is_absolute() else project / p, "reference")
+        return p if p.is_absolute() else project / p
+
+    for h in asm.hint_paths:
+        p = resolve(h)
+        if player and is_editor_ref(p.stem):
+            continue
+        add(p, "reference")
 
     # ProjectReference points at a sibling generated csproj, NOT a HintPath. Its
     # build output is Unity's compiled DLL. Miss this and you lose every package
     # assembly (Entities, Rukhanka, ...) — worth ~370 phantom errors on a DOTS
     # project.
     for name in asm.project_refs:
+        if player and is_editor_ref(name):
+            continue
         add(script_assemblies / f"{name}.dll", f"ProjectReference {name}")
 
-    return refs, warnings, important
+    analyzers: list[Path] = []
+    for h in asm.analyzers:
+        p = resolve(h)
+        if p.is_file():
+            if p not in analyzers:
+                analyzers.append(p)
+        else:
+            warnings.append(f"missing analyzer: {p}")
+
+    return refs, warnings, important, analyzers
+
+
+_EDITOR_REF_RE = re.compile(r"(^|[.\-])Editor([.\-]|$)")
+
+
+def is_editor_ref(stem: str) -> bool:
+    """True for an assembly a player build never sees: UnityEditor*, *.Editor*, *-Editor."""
+    return stem.startswith("UnityEditor") or bool(_EDITOR_REF_RE.search(stem))
 
 
 def dependency_waves(selected: list[Assembly], project: Path) -> tuple[list[list[Assembly]], dict[str, set[str]]]:
@@ -565,20 +599,28 @@ def compile_assembly(
     unity_root: Path,
     recorded_root: "Path | None",
     outdir: Path,
-    mono: Path,
-    csc: Path,
+    runner: list[str],
     suppress: bool,
     verbose: bool,
     fresh: set[str],
+    player: bool,
+    analyzer_mode: str,
 ) -> Result:
+    analyzers_on = analyzer_mode != "none"
     res = Result(asm)
-    refs, res.ref_warnings, res.important = build_references(
-        asm, project, unity_root, recorded_root, outdir, fresh
+    refs, res.ref_warnings, res.important, analyzers = build_references(
+        asm, project, unity_root, recorded_root, outdir, fresh, player
     )
 
-    if not asm.sources:
+    sources = asm.sources + [f for f in asm.extra_sources if f not in asm.sources]
+    if not sources:
         res.ok = True
         return res
+
+    defines = asm.defines
+    if player:
+        # As a player build compiles it: no UNITY_EDITOR, UNITY_EDITOR_64, UNITY_EDITOR_LINUX...
+        defines = [d for d in defines if not d.startswith("UNITY_EDITOR")]
 
     args = [
         "-nologo",
@@ -588,15 +630,17 @@ def compile_assembly(
         "-unsafe+" if asm.unsafe else "-unsafe-",
         f"-out:{outdir / (asm.name + '.dll')}",
     ]
-    if asm.defines:
-        args.append("-define:" + ";".join(asm.defines))
+    if defines:
+        args.append("-define:" + ";".join(defines))
     nowarn = list(asm.nowarn)
     if suppress:
         nowarn += NOISE_WARNINGS
     if nowarn:
         args.append("-nowarn:" + ";".join(sorted(set(nowarn))))
     args += [f"-r:{r}" for r in refs]
-    args += [str(s) for s in asm.sources]
+    if analyzers_on:
+        args += [f"-analyzer:{a}" for a in analyzers]
+    args += [str(s) for s in sources]
 
     # Response file: 400+ references and 250+ sources per assembly, many with
     # spaces in the path ("JMO Assets"). csc's response-file quoting handles it
@@ -614,10 +658,11 @@ def compile_assembly(
 
     # -noconfig must be on the command line: csc warns (CS2023) and ignores it
     # when it appears inside a response file.
-    cmd = [str(mono), str(csc), "-noconfig", f"@{rsp}"]
+    cmd = [*runner, "-noconfig", f"@{rsp}"]
     if verbose:
         res.lines.append("  $ " + " ".join(shlex.quote(c) for c in cmd))
-        res.lines.append(f"  {len(refs)} references, {len(asm.sources)} sources")
+        res.lines.append(f"  {len(refs)} references, {len(analyzers) if analyzers_on else 0} analyzers, "
+                         f"{len(sources)} sources")
 
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -629,11 +674,17 @@ def compile_assembly(
     )
     res.seconds = time.perf_counter() - t0
 
+    seen: set[str] = set()
     for line in (proc.stdout + proc.stderr).splitlines():
         if not line.strip():
             continue
+        # Report paths relative to the project, like Unity's console does.
+        line = line.replace(str(project) + "/", "")
         m = DIAG_RE.search(line)
         if m:
+            if line in seen:  # analyzers can report one diagnostic twice
+                continue
+            seen.add(line)
             if m.group(1) == "error":
                 res.errors += 1
             else:
@@ -642,6 +693,39 @@ def compile_assembly(
 
     res.ok = proc.returncode == 0 and res.errors == 0
     return res
+
+
+def find_compiler(data: Path) -> tuple[list[str], str]:
+    """The Roslyn Unity itself compiles with, as an argv prefix, plus a label.
+
+    Unity 6 compiles with the Roslyn of its bundled .NET SDK
+    (Data/DotNetSdk/sdk/<v>/Roslyn/bincore/csc.dll, run by Data/DotNetSdk/dotnet).
+    The csc.exe under MonoBleedingEdge is a 2020 Roslyn (3.7) that rejects C# 9
+    (static lambdas, ...): it is only the fallback for older editors.
+    CSCCHECK_CSC=/path/to/csc.dll overrides (run with the bundled dotnet).
+    """
+    dotnet = data / "DotNetSdk" / ("dotnet.exe" if os.name == "nt" else "dotnet")
+    env = os.environ.get("CSCCHECK_CSC")
+    if env:
+        if not dotnet.is_file():
+            die(f"CSCCHECK_CSC is set but {dotnet} does not exist")
+        return [str(dotnet), env], f"{env} (CSCCHECK_CSC)"
+    if dotnet.is_file():
+        def ver(p: Path) -> tuple:
+            return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", p.parts[-4]))
+        cands = sorted((data / "DotNetSdk" / "sdk").glob("*/Roslyn/bincore/csc.dll"), key=ver)
+        if cands:
+            return [str(dotnet), str(cands[-1])], f"Roslyn of .NET SDK {cands[-1].parts[-4]}"
+    mono = None
+    for cand in ("bin-linux64/mono", "bin/mono", "bin-osx64/mono", "bin/mono.exe"):
+        c = data / "MonoBleedingEdge" / cand
+        if c.is_file():
+            mono = c
+            break
+    csc = data / "MonoBleedingEdge" / "lib" / "mono" / "4.5" / "csc.exe"
+    if mono is None or not csc.is_file():
+        die(f"no C# compiler under {data} (neither DotNetSdk/ nor MonoBleedingEdge/); set UNITY_ROOT")
+    return [str(mono), str(csc)], "MonoBleedingEdge csc.exe (old Roslyn: no C# 9+)"
 
 
 # ---------------------------------------------------------------------------
@@ -663,8 +747,12 @@ examples:
   unity-csccheck . Assets/Game/Foo.cs            the assembly that owns this file
   unity-csccheck . --scope all                   include immutable PackageCache assemblies
   unity-csccheck . --list                        show assemblies and where their sources live
+  unity-csccheck . --player                      runtime assemblies as a player build sees them
+  unity-csccheck . --extra /scratch/Tool.cs      type-check a file that is not in the project
   UNITY_ROOT=/path/to/Editor unity-csccheck .    override editor location
 
+Prints every error, then a last line
+  COMPILE: ok|errors (editor|player) errors=N warnings=M <seconds>s
 exit: 0 clean · 1 compile errors · 2 setup problem
 """,
     )
@@ -679,6 +767,23 @@ exit: 0 clean · 1 compile errors · 2 setup problem
     ap.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4),
                     help="parallel compiles (default: %(default)s)")
     ap.add_argument("--list", action="store_true", help="list assemblies and exit")
+    ap.add_argument("--player", action="store_true",
+                    help="compile the runtime assemblies as a player build sees them: no UNITY_EDITOR* "
+                         "defines, no editor assemblies referenced. Catches editor API used in runtime "
+                         "code without an #if UNITY_EDITOR guard")
+    ap.add_argument("--extra", action="append", default=[], metavar="FILE.cs",
+                    help="also compile a file that is not in the project (a scaffold, a helper) into a "
+                         "selected editor assembly (a runtime one with --player); its warnings are "
+                         "always printed. Repeatable")
+    ap.add_argument("--extra-into", metavar="NAME", help="the assembly --extra files join (default: the "
+                    "editor/runtime assembly that depends on the most other selected ones)")
+    ap.add_argument("--warn", metavar="REGEX", help="also print warnings whose line matches REGEX")
+    ap.add_argument("--all-warnings", action="store_true", help="print every warning (default: count only)")
+    ap.add_argument("--no-analyzers", action="store_true",
+                    help="skip the csproj's Roslyn analyzers and source generators: several times faster on a "
+                         "DOTS project, but misses every error only they report (Entities' EA0001 blob "
+                         "copy, EA0007 missing partial, ...). -skipanalyzers misses those too")
+    ap.add_argument("--log", metavar="FILE", help="also write the full output, every warning included, to FILE")
     ap.add_argument("--no-suppress", action="store_true",
                     help="do not pass the known-noise -nowarn set (see NOISE_WARNINGS)")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print failures and the summary")
@@ -712,19 +817,7 @@ exit: 0 clean · 1 compile errors · 2 setup problem
         )
 
     unity_root, recorded_root = detect_unity_root(project, assemblies)
-    data = unity_root / "Data"
-    mono = data / "MonoBleedingEdge" / "bin-linux64" / "mono"
-    if not mono.is_file():
-        for cand in ("bin/mono", "bin-osx64/mono", "bin/mono.exe"):
-            c = data / "MonoBleedingEdge" / cand
-            if c.is_file():
-                mono = c
-                break
-    csc = data / "MonoBleedingEdge" / "lib" / "mono" / "4.5" / "csc.exe"
-    if not mono.is_file():
-        die(f"mono not found under {data / 'MonoBleedingEdge'} (set UNITY_ROOT)")
-    if not csc.is_file():
-        die(f"csc.exe not found at {csc} (set UNITY_ROOT)")
+    runner, compiler_label = find_compiler(unity_root / "Data")
 
     if args.list:
         print(f"{project}  ({len(assemblies)} assemblies)")
@@ -779,14 +872,47 @@ exit: 0 clean · 1 compile errors · 2 setup problem
     # Unity regenerates. Nothing to check, and its stale reference list is noise.
     selected = [a for a in selected if a.sources]
 
+    analyzer_mode = "none" if args.no_analyzers else "all"
+    mode = "player" if args.player else "editor"
+    if args.player:
+        selected = [a for a in selected if not a.is_editor_only()]
+
+    extras = []
+    for e in args.extra:
+        p = Path(e).resolve()
+        if not p.is_file() or p.suffix != ".cs":
+            die(f"--extra: not a .cs file: {e}")
+        extras.append(p)
+    host = None
+    if extras:
+        # Editor mode: an editor assembly; player mode: a runtime one. The default is
+        # the one that depends on the most other selected assemblies (it sees the most
+        # types: Game.Editor over a vendor's editor folder), then the most references.
+        pool = [a for a in selected if a.is_editor_only() != args.player]
+        if args.extra_into:
+            pool = [a for a in selected if a.name == args.extra_into]
+            if not pool:
+                die(f"--extra-into {args.extra_into}: not among the selected {mode} assemblies (try --list)")
+        names = {a.name for a in selected}
+        pool.sort(key=lambda a: (-len(set(a.project_refs) & names),
+                                 -(len(a.project_refs) + len(a.hint_paths)), a.name))
+        if not pool:
+            die(f"--extra needs a{'' if args.player else 'n editor'} {'runtime ' if args.player else ''}"
+                "assembly in the selection")
+        host = pool[0]
+        host.extra_sources = extras
+
     if not selected:
-        die(f"nothing to compile at --scope {args.scope} (try --list)")
+        die(f"nothing to compile at --scope {args.scope} in {mode} mode (try --list)")
 
     if not args.quiet:
         print(f"unity-csccheck {VERSION}  ·  {project}")
         print(f"  unity   {unity_root}")
-        print(f"  scope   {args.scope} — {len(selected)} of {len(assemblies)} assemblies, "
+        print(f"  csc     {compiler_label}, analyzers: {analyzer_mode}")
+        print(f"  scope   {args.scope}, {mode} — {len(selected)} of {len(assemblies)} assemblies, "
               f"{sum(len(a.sources) for a in selected)} sources")
+        if extras:
+            print(f"  extra   {', '.join(str(e) for e in extras)} -> {host.name}")
         stale = sum(a.added_from_disk for a in selected if not a.borrowed_from)
         if stale:
             print(f"  note    {stale} source(s) found on disk but not in any csproj "
@@ -806,7 +932,8 @@ exit: 0 clean · 1 compile errors · 2 setup problem
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
                 futures = [
                     ex.submit(compile_assembly, a, project, unity_root, recorded_root,
-                              outdir, mono, csc, not args.no_suppress, args.verbose, fresh)
+                              outdir, runner, not args.no_suppress, args.verbose, fresh,
+                              args.player, analyzer_mode)
                     for a in wave
                 ]
                 for f in concurrent.futures.as_completed(futures):
@@ -823,43 +950,76 @@ exit: 0 clean · 1 compile errors · 2 setup problem
     width = max(len(r.asm.name) for r in results)
     failed = [r for r in results if not r.ok]
     total_warnings = sum(r.warnings for r in results)
+    total_errors = sum(r.errors for r in results)
 
-    print()
+    warn_re = re.compile(args.warn) if args.warn else None
+    extra_names = [e.name for e in extras]
+
+    def show_warning(line: str) -> bool:
+        return (args.all_warnings or args.verbose
+                or (warn_re is not None and warn_re.search(line) is not None)
+                or any(n in line for n in extra_names))
+
+    log_lines: list[str] = []
+    out_lines: list[str] = []
+
+    def emit(line: str, to_screen: bool = True) -> None:
+        log_lines.append(line)
+        if to_screen:
+            out_lines.append(line)
+
+    emit("")
     for r in results:
-        if r.ok and args.quiet:
-            continue
+        quiet_row = r.ok and args.quiet
         status = "OK  " if r.ok else "FAIL"
-        extra = f"  {r.warnings} warn" if r.warnings else ""
-        print(f"  {status}  {r.asm.name:<{width}}  {len(r.asm.sources):>4} files  "
-              f"{r.seconds:>5.2f}s{extra}")
+        tail = f"  {r.warnings} warn" if r.warnings else ""
+        emit(f"  {status}  {r.asm.name:<{width}}  {len(r.asm.sources) + len(r.asm.extra_sources):>4} files  "
+             f"{r.seconds:>5.2f}s{tail}", not quiet_row)
+        for w in r.important:
+            emit(f"          ! {w}", not quiet_row)
         # A reference the csproj lists but Unity has since pruned only matters if
         # the compile actually failed; otherwise it is noise. Always countable.
-        for w in r.important:
-            print(f"          ! {w}")
         if r.ref_warnings:
             if r.ok and not args.verbose:
-                print(f"          ! {len(r.ref_warnings)} reference(s) in "
-                      f"{r.asm.csproj.name} do not exist on disk (-v to list)")
+                emit(f"          ! {len(r.ref_warnings)} reference(s)/analyzer(s) in "
+                     f"{r.asm.csproj.name} do not exist on disk (-v to list)", not quiet_row)
+                for w in r.ref_warnings:
+                    emit(f"          ! {w}", False)
             else:
                 for w in r.ref_warnings:
-                    print(f"          ! {w}")
+                    emit(f"          ! {w}")
         if r.asm.missing_sources and args.verbose:
-            print(f"          ! {len(r.asm.missing_sources)} source(s) listed in "
-                  f"{r.asm.csproj.name} do not exist on disk (stale csproj)")
+            emit(f"          ! {len(r.asm.missing_sources)} source(s) listed in "
+                 f"{r.asm.csproj.name} do not exist on disk (stale csproj)")
         for line in r.lines:
-            if r.ok and not args.verbose and DIAG_RE.search(line) is None:
-                continue
-            print(f"        {line}")
+            m = DIAG_RE.search(line)
+            if m is None:
+                # Non-diagnostic compiler output (a crash, a bad switch) matters on failure.
+                emit(f"        {line}", (not r.ok) or args.verbose)
+            elif m.group(1) == "error":
+                emit(f"        {line}")
+            else:
+                emit(f"        {line}", show_warning(line))
 
-    print()
-    print(f"  {len(results)} assemblies · {len(results) - len(failed)} ok · "
-          f"{len(failed)} failed · "
-          f"{total_warnings} warnings · {wall:.1f}s")
+    emit("")
+    emit(f"  {len(results)} assemblies · {len(results) - len(failed)} ok · "
+         f"{len(failed)} failed · {total_warnings} warnings · {wall:.1f}s")
     if failed:
-        print("COMPILE FAILED: " + ", ".join(r.asm.name for r in failed))
-        return 1
-    print("COMPILE OK")
-    return 0
+        emit("  failed: " + ", ".join(r.asm.name for r in failed))
+    status = "errors" if failed else "ok"
+    final = (f"COMPILE: {status} ({mode}) errors={max(total_errors, len(failed))} "
+             f"warnings={total_warnings} {wall:.1f}s")
+    if args.log:
+        final_log = final
+        try:
+            Path(args.log).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.log).write_text("\n".join(log_lines + [final_log]) + "\n", encoding="utf-8")
+            final += f"  (full log {args.log})"
+        except OSError as exc:
+            out_lines.append(f"  ! cannot write --log {args.log}: {exc}")
+    print("\n".join(out_lines))
+    print(final)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
