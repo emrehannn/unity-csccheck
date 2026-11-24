@@ -1017,7 +1017,12 @@ exit: 0 clean · 1 compile errors · 2 setup problem
             final += f"  (full log {args.log})"
         except OSError as exc:
             out_lines.append(f"  ! cannot write --log {args.log}: {exc}")
-    print("\n".join(out_lines))
+    # -q on a clean run leaves only blank separators: print no run of blank lines.
+    shown = [l for i, l in enumerate(out_lines) if l or (i > 0 and out_lines[i - 1])]
+    while shown and not shown[0]:
+        shown.pop(0)
+    if shown:
+        print("\n".join(shown))
     print(final)
     return 1 if failed else 0
 
