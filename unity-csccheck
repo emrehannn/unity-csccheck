@@ -35,7 +35,9 @@ WHY PER-ASSEMBLY
     a *runtime* asmdef carries the UnityEditor references, because editor-time
     compilation has to accept `#if UNITY_EDITOR` code; Unity only rejects it at
     player-build time. `--player` is that player-profile compile: runtime
-    assemblies, no UNITY_EDITOR* defines, no editor assemblies referenced.
+    assemblies, no UNITY_EDITOR* defines, no editor assemblies referenced, and
+    the .asmdef platform rules of the active build target applied (see
+    PlayerModel).
 
 REQUIREMENTS
     - Unity installed (auto-detected from the csproj HintPaths; `UNITY_ROOT` overrides).
@@ -64,7 +66,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Known-noise diagnostics.
@@ -121,6 +123,7 @@ class Assembly:
         self.extra_sources: list[Path] = []
         self.added_from_disk = 0
         self.borrowed_from: "str | None" = None
+        self.player_only = False  # built from source for --player only (see PlayerModel)
         self._parse()
 
     def _abs(self, raw: str) -> Path:
@@ -486,6 +489,8 @@ def build_references(
             candidate = outdir / f"{p.stem}.dll"
             if candidate.is_file():
                 p = candidate
+            elif not p.is_file():
+                important.append(f"{p.stem} did not compile, so it is missing here: errors may cascade")
             else:
                 important.append(
                     f"{p.stem} did not compile — fell back to Unity's prebuilt "
@@ -542,6 +547,293 @@ _EDITOR_REF_RE = re.compile(r"(^|[.\-])Editor([.\-]|$)")
 def is_editor_ref(stem: str) -> bool:
     """True for an assembly a player build never sees: UnityEditor*, *.Editor*, *-Editor."""
     return stem.startswith("UnityEditor") or bool(_EDITOR_REF_RE.search(stem))
+
+
+# ---------------------------------------------------------------------------
+# Player platform model (--player)
+#
+# The Editor compiles only the assemblies whose .asmdef allows the "Editor"
+# platform, so Library/ScriptAssemblies and the generated csproj files describe
+# the Editor's graph. A player build for the active build target compiles a
+# different one. Packages ship stub/real pairs that only differ by platform:
+# Unity IAP's Unity.Purchasing.SecurityStub (includePlatforms Editor + desktop
+# + consoles) and Unity.Purchasing.Security (excludePlatforms Editor, so it
+# exists only in a mobile player, and declares types the stub does not). A
+# player check against the Editor's references then reports false errors.
+#
+# So in player mode, for the active build target T (read from the csproj
+# defines), every assembly is judged by its .asmdef as Unity would:
+#   - allowed on T: includePlatforms names T, or it is empty and
+#     excludePlatforms does not; and its defineConstraints hold.
+#   - an assembly not allowed on T is dropped, both as a reference and from
+#     the assemblies compiled;
+#   - an assembly allowed on T but not on the Editor has no DLL anywhere: it
+#     is compiled from its sources first (when something selected needs it)
+#     and referenced by the assemblies whose .asmdef names it, or by the
+#     predefined ones (Assembly-CSharp*) when it is autoReferenced.
+# ---------------------------------------------------------------------------
+
+# Define -> asmdef platform name. One per csproj; order matters only in that
+# every entry is specific.
+PLATFORM_DEFINES = [
+    ("UNITY_ANDROID", "Android"),
+    ("UNITY_IOS", "iOS"),
+    ("UNITY_TVOS", "tvOS"),
+    ("UNITY_VISIONOS", "VisionOS"),
+    ("UNITY_WEBGL", "WebGL"),
+    ("UNITY_STANDALONE_WIN", "WindowsStandalone64"),
+    ("UNITY_STANDALONE_OSX", "macOSStandalone"),
+    ("UNITY_STANDALONE_LINUX", "LinuxStandalone64"),
+    ("UNITY_WSA", "WSA"),
+    ("UNITY_PS4", "PS4"),
+    ("UNITY_PS5", "PS5"),
+    ("UNITY_SWITCH", "Switch"),
+    ("UNITY_GAMECORE_SCARLETT", "GameCoreScarlett"),
+    ("UNITY_GAMECORE_XBOXONE", "GameCoreXboxOne"),
+    ("UNITY_EMBEDDED_LINUX", "EmbeddedLinux"),
+    ("UNITY_QNX", "QNX"),
+]
+
+PREDEFINED_RUNTIME = ("Assembly-CSharp", "Assembly-CSharp-firstpass")
+
+
+def csproj_platform(defines: list[str]) -> "str | None":
+    ds = set(defines)
+    for d, plat in PLATFORM_DEFINES:
+        if d in ds:
+            return plat
+    return None
+
+
+class AsmDef:
+    def __init__(self, path: Path, data: dict):
+        self.path = path
+        self.dir = path.parent
+        self.name = data.get("name") or path.stem
+        self.references: list[str] = [r for r in data.get("references") or [] if isinstance(r, str)]
+        self.include: list[str] = list(data.get("includePlatforms") or [])
+        self.exclude: list[str] = list(data.get("excludePlatforms") or [])
+        self.auto_referenced = data.get("autoReferenced", True) is not False
+        self.constraints: list[str] = [c for c in data.get("defineConstraints") or [] if isinstance(c, str)]
+        self.version_defines: list[dict] = [v for v in data.get("versionDefines") or [] if isinstance(v, dict)]
+        self.unsafe = bool(data.get("allowUnsafeCode"))
+
+    def platform_allowed(self, platform: str) -> bool:
+        if self.include:
+            return platform in self.include
+        return platform not in self.exclude
+
+
+def _version_tuple(s: str) -> tuple:
+    # "1.2.3-pre.4" -> (1, 2, 3); "6000.6.0f1" -> (6000, 6, 0). Pre-release tags are ignored.
+    m = re.match(r"\s*(\d+(?:\.\d+)*)", s or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+
+def _vcmp(a: tuple, b: tuple) -> int:
+    n = max(len(a), len(b))
+    a, b = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def version_expr_holds(expr: str, version: str) -> bool:
+    """Unity's versionDefines expression: "x" means >= x; "[x,y)", "(x,y]", "[x]" are ranges."""
+    v = _version_tuple(version)
+    expr = (expr or "").strip()
+    if not v:
+        return False
+    if not expr:
+        return True
+    if expr[0] in "[(" and expr[-1] in "])":
+        body = expr[1:-1]
+        if "," not in body:
+            return _vcmp(v, _version_tuple(body)) == 0
+        lo, hi = (p.strip() for p in body.split(",", 1))
+        if lo:
+            c = _vcmp(v, _version_tuple(lo))
+            if c < 0 or (c == 0 and expr[0] == "("):
+                return False
+        if hi:
+            c = _vcmp(v, _version_tuple(hi))
+            if c > 0 or (c == 0 and expr[-1] == ")"):
+                return False
+        return True
+    return _vcmp(v, _version_tuple(expr)) >= 0
+
+
+def constraints_hold(constraints: list[str], defines: set[str]) -> bool:
+    for c in constraints:
+        alts = [a.strip() for a in c.split("||") if a.strip()]
+        if alts and not any((a[1:] not in defines) if a.startswith("!") else (a in defines) for a in alts):
+            return False
+    return True
+
+
+class PlayerModel:
+    """What a player build for the active build target compiles, judged from the .asmdefs."""
+
+    def __init__(self, project: Path, assemblies: list[Assembly]):
+        self.project = project
+        self.notes: list[str] = []
+        self.by_name: dict[str, AsmDef] = {}
+        self.guid_to_name: dict[str, str] = {}
+        self.versions: dict[str, str] = {}
+        self._scan()
+
+        # Active build target: majority vote over the runtime csprojs (a stale csproj
+        # left over from an older target is outvoted), ties to the newest file.
+        votes: dict[str, list[float]] = {}
+        for a in assemblies:
+            if a.is_editor_only() or a.borrowed_from:
+                continue
+            p = csproj_platform(a.defines)
+            if p:
+                votes.setdefault(p, []).append(a.csproj.stat().st_mtime)
+        self.platform: "str | None" = None
+        if votes:
+            self.platform = max(votes, key=lambda p: (len(votes[p]), max(votes[p])))
+        # Project-wide player defines: what every runtime csproj of that target shares
+        # (drops each csproj's own versionDefines), minus the Editor's.
+        common: "set[str] | None" = None
+        for a in assemblies:
+            if a.is_editor_only() or a.borrowed_from or csproj_platform(a.defines) != self.platform:
+                continue
+            common = set(a.defines) if common is None else common & set(a.defines)
+        self.base_defines = sorted(d for d in (common or set()) if not d.startswith("UNITY_EDITOR"))
+
+        ver = ""
+        pv = project / "ProjectSettings" / "ProjectVersion.txt"
+        if pv.is_file():
+            m = re.search(r"m_EditorVersion:\s*(\S+)", pv.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                ver = m.group(1)
+        self.versions.setdefault("Unity", ver)
+
+        script_assemblies = project / "Library" / "ScriptAssemblies"
+        self.dropped: set[str] = set()      # not in the player: never referenced, never compiled
+        self.player_only: set[str] = set()  # in the player, not in the Editor: compiled from source
+        if self.platform is None:
+            return
+        for name, ad in self.by_name.items():
+            if not self.in_player(ad):
+                self.dropped.add(name)
+            elif (not ad.platform_allowed("Editor")
+                  and not (script_assemblies / f"{name}.dll").is_file()):
+                self.player_only.add(name)
+
+    def _scan(self) -> None:
+        import json
+
+        roots = [self.project / "Assets", self.project / "Packages", self.project / "Library" / "PackageCache"]
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
+                d = Path(dirpath)
+                for fn in filenames:
+                    if fn == "package.json" and d.parent.name in ("PackageCache", "Packages"):
+                        data = _read_json(d / fn)
+                        if data.get("name") and data.get("version"):
+                            self.versions[data["name"]] = str(data["version"])
+                    if not fn.endswith(".asmdef"):
+                        continue
+                    data = _read_json(d / fn)
+                    if not data:
+                        continue
+                    ad = AsmDef(d / fn, data)
+                    # A project asmdef shadows nothing in practice; first one wins.
+                    self.by_name.setdefault(ad.name, ad)
+                    meta = d / (fn + ".meta")
+                    if meta.is_file():
+                        m = re.search(r"guid:\s*([0-9a-f]{32})",
+                                      meta.read_text(encoding="utf-8", errors="replace"))
+                        if m:
+                            self.guid_to_name[m.group(1)] = ad.name
+
+    def defines_for(self, ad: AsmDef) -> list[str]:
+        out = list(self.base_defines)
+        for vd in ad.version_defines:
+            res, define = vd.get("name"), vd.get("define")
+            if res and define and res in self.versions and version_expr_holds(vd.get("expression", ""),
+                                                                               self.versions[res]):
+                out.append(define)
+        return out
+
+    def in_player(self, ad: AsmDef) -> bool:
+        if self.platform is None or not ad.platform_allowed(self.platform):
+            return False
+        return constraints_hold(ad.constraints, set(self.defines_for(ad)))
+
+    def ref_names(self, ad: AsmDef) -> list[str]:
+        out = []
+        for r in ad.references:
+            n = self.guid_to_name.get(r[5:]) if r.startswith("GUID:") else r
+            if n and n not in out:
+                out.append(n)
+        return out
+
+    def player_refs_of(self, name: str) -> list[str]:
+        """Player-only assemblies the assembly `name` references in a player build."""
+        if name in PREDEFINED_RUNTIME:
+            return sorted(n for n in self.player_only if self.by_name[n].auto_referenced)
+        ad = self.by_name.get(name)
+        if ad is None:
+            return []
+        return [n for n in self.ref_names(ad) if n in self.player_only]
+
+    def sources_of(self, ad: AsmDef) -> list[Path]:
+        rel = ad.dir.relative_to(self.project).as_posix()
+        found, _ = discover_sources(self.project, [rel])
+        return found.get(ad.name, [])
+
+    def apply(self, selected: list[Assembly], donor: "Assembly | None") -> list[Assembly]:
+        """Rewire `selected` for the player build; return the player-only assemblies to compile first."""
+        script_assemblies = self.project / "Library" / "ScriptAssemblies"
+        for a in selected:
+            a.hint_paths = [h for h in a.hint_paths
+                            if not (Path(h.replace("\\", "/")).parent.name == "ScriptAssemblies"
+                                    and Path(h.replace("\\", "/")).stem in self.dropped)]
+            a.project_refs = [n for n in a.project_refs if n not in self.dropped]
+            a.project_refs += [n for n in self.player_refs_of(a.name) if n not in a.project_refs]
+
+        needed: list[str] = []
+        queue = [n for a in selected for n in a.project_refs if n in self.player_only]
+        while queue:
+            n = queue.pop(0)
+            if n in needed:
+                continue
+            needed.append(n)
+            queue += self.player_refs_of(n)
+        if needed and donor is None:
+            self.notes.append("no runtime csproj to borrow framework references from; "
+                              f"not building {', '.join(needed)}")
+            return []
+
+        built: list[Assembly] = []
+        for n in sorted(needed):
+            ad = self.by_name[n]
+            asm = Assembly(donor.csproj, self.project)
+            asm.name = n
+            asm.sources = self.sources_of(ad)
+            asm.declared_sources = [s.relative_to(self.project).as_posix() for s in asm.sources]
+            asm.missing_sources = []
+            asm.defines = self.defines_for(ad)
+            asm.unsafe = ad.unsafe
+            # Framework, engine and precompiled references from the donor; script
+            # assemblies from this asmdef's own reference list, as Unity resolves them.
+            asm.hint_paths = [h for h in donor.hint_paths
+                              if Path(h.replace("\\", "/")).parent.name != "ScriptAssemblies"
+                              and not is_editor_ref(Path(h.replace("\\", "/")).stem)]
+            asm.project_refs = [r for r in self.ref_names(ad)
+                                if r not in self.dropped
+                                and (r in self.player_only or (script_assemblies / f"{r}.dll").is_file())]
+            if asm.source_scope() == "cache":
+                asm.analyzers = []  # package code: not ours to analyse, and its errors are not reported
+            asm.borrowed_from = None
+            asm.player_only = True
+            built.append(asm)
+        return built
 
 
 def dependency_waves(selected: list[Assembly], project: Path) -> tuple[list[list[Assembly]], dict[str, set[str]]]:
@@ -769,8 +1061,9 @@ exit: 0 clean · 1 compile errors · 2 setup problem
     ap.add_argument("--list", action="store_true", help="list assemblies and exit")
     ap.add_argument("--player", action="store_true",
                     help="compile the runtime assemblies as a player build sees them: no UNITY_EDITOR* "
-                         "defines, no editor assemblies referenced. Catches editor API used in runtime "
-                         "code without an #if UNITY_EDITOR guard")
+                         "defines, no editor assemblies referenced, the active build target's .asmdef "
+                         "platforms applied. Catches editor API used in runtime code without an "
+                         "#if UNITY_EDITOR guard")
     ap.add_argument("--extra", action="append", default=[], metavar="FILE.cs",
                     help="also compile a file that is not in the project (a scaffold, a helper) into a "
                          "selected editor assembly (a runtime one with --player); its warnings are "
@@ -874,8 +1167,12 @@ exit: 0 clean · 1 compile errors · 2 setup problem
 
     analyzer_mode = "none" if args.no_analyzers else "all"
     mode = "player" if args.player else "editor"
+    model = None
     if args.player:
         selected = [a for a in selected if not a.is_editor_only()]
+        model = PlayerModel(project, assemblies)
+        if model.platform:
+            selected = [a for a in selected if a.name not in model.dropped]
 
     extras = []
     for e in args.extra:
@@ -905,6 +1202,24 @@ exit: 0 clean · 1 compile errors · 2 setup problem
     if not selected:
         die(f"nothing to compile at --scope {args.scope} in {mode} mode (try --list)")
 
+    player_notes: list[str] = []
+    if model is not None:
+        if model.platform is None:
+            player_notes.append("player: no build-target define (UNITY_ANDROID, UNITY_IOS, ...) in any csproj; "
+                                "references are the Editor's, unfiltered by platform")
+        else:
+            donors = [a for a in assemblies if not a.is_editor_only() and not a.borrowed_from
+                      and csproj_platform(a.defines) == model.platform]
+            donor = max(donors, key=lambda a: (a.name == "Assembly-CSharp", len(a.hint_paths)), default=None)
+            built_here = model.apply(selected, donor)
+            selected = built_here + selected
+            player_notes.append(f"player: {model.platform} build target; {len(model.dropped)} assemblies "
+                                "outside this player dropped from references")
+            if built_here:
+                player_notes.append("player: built from source (player-only, no Editor DLL): "
+                                    + ", ".join(a.name for a in built_here))
+        player_notes += [f"player: {n}" for n in model.notes]
+
     if not args.quiet:
         print(f"unity-csccheck {VERSION}  ·  {project}")
         print(f"  unity   {unity_root}")
@@ -918,6 +1233,8 @@ exit: 0 clean · 1 compile errors · 2 setup problem
             print(f"  note    {stale} source(s) found on disk but not in any csproj "
                   "(Unity has not regenerated them) — included anyway")
         for n in disc_notes:
+            print(f"  note    {n}")
+        for n in player_notes:
             print(f"  note    {n}")
 
     # Nothing is written inside the project — output goes to a private temp dir.
@@ -969,10 +1286,15 @@ exit: 0 clean · 1 compile errors · 2 setup problem
             out_lines.append(line)
 
     emit("")
+    if args.quiet:
+        for n in player_notes:
+            emit(f"  note    {n}", False)
     for r in results:
         quiet_row = r.ok and args.quiet
         status = "OK  " if r.ok else "FAIL"
         tail = f"  {r.warnings} warn" if r.warnings else ""
+        if r.asm.player_only:
+            tail += "  (player-only, built from source)"
         emit(f"  {status}  {r.asm.name:<{width}}  {len(r.asm.sources) + len(r.asm.extra_sources):>4} files  "
              f"{r.seconds:>5.2f}s{tail}", not quiet_row)
         for w in r.important:

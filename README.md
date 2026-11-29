@@ -69,9 +69,22 @@ editor API used in runtime code without an `#if UNITY_EDITOR` guard. Unity itsel
 those when a player build fails. Editor mode can't catch them, because Unity's generated csproj
 for a runtime assembly references UnityEditor on purpose.
 
-It still uses the editor csproj's reference set, so a package that swaps assemblies per
-platform can produce false errors. Example: a Purchasing csproj references a `SecurityStub` in
-place of `Unity.Purchasing.Security`.
+It also follows the active build target (read from the csproj defines: `UNITY_ANDROID`,
+`UNITY_IOS`, `UNITY_STANDALONE_LINUX`, ...) the way a player build does, judging every
+`.asmdef` in `Assets/`, `Packages/` and `Library/PackageCache/` by its `includePlatforms`,
+`excludePlatforms` and `defineConstraints`:
+
+- an assembly that is not in this player (an Editor-only one, or a stub such as Unity IAP's
+  `Unity.Purchasing.SecurityStub`, which a mobile player does not get) is dropped from every
+  reference set and is not compiled;
+- an assembly that is in this player but not in the Editor (Unity IAP's
+  `Unity.Purchasing.Security`, which excludes the Editor) has no DLL anywhere, so it is compiled
+  from its sources first, with its own `.asmdef` references and `versionDefines`, and referenced
+  by the assemblies that name it (or, when it is `autoReferenced`, by `Assembly-CSharp*`). Its
+  row says `(player-only, built from source)`.
+
+The run prints which target it used and what it built. With no build-target define in any
+csproj, references stay the Editor's.
 
 ### `--extra FILE.cs`
 
@@ -181,7 +194,8 @@ compiler won't silence an error this way, so nothing here can hide a real failur
 - **Package sources are not compiled** at the default scope: they are referenced as Unity's
   compiled DLLs. `--scope all` compiles them as well.
 - Compiles with the defines Unity recorded for the editor; `--player` removes the editor ones
-  but does not switch build target (no `UNITY_ANDROID` ↔ `UNITY_IOS`).
+  and follows the Editor's active build target, but does not switch it (no `UNITY_ANDROID` ↔
+  `UNITY_IOS`).
 
 ## Verified against (Unity 6000.6, Linux)
 
