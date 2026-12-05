@@ -248,6 +248,18 @@ def merge_discovered(assemblies: list[Assembly], project: Path) -> tuple[list[As
             asm.added_from_disk = len(added)
 
     donors = ("Assembly-CSharp", "Assembly-CSharp-Editor")
+    new_names = [n for n in discovered if n not in by_name]
+    own_refs = _asmdef_references(project, list(discovered))
+
+    # A csproj is regenerated only when Unity compiles; an .asmdef edited since (an overlay, a merge)
+    # may name assemblies the csproj does not. Add them: the .asmdef is what Unity will compile with.
+    for asm in assemblies:
+        if asm.source_scope() == "cache" or asm.name not in own_refs:
+            continue
+        extra = [r for r in own_refs[asm.name] if r not in asm.project_refs and r != asm.name]
+        if extra:
+            asm.project_refs = asm.project_refs + extra
+            notes.append(f"{asm.name}: .asmdef references not in its csproj yet, added: {', '.join(extra)}")
     for name, files in sorted(discovered.items()):
         if name in by_name:
             continue
@@ -263,11 +275,18 @@ def merge_discovered(assemblies: list[Assembly], project: Path) -> tuple[list[As
         synth.missing_sources = []
         synth.borrowed_from = donor.name
         synth.added_from_disk = len(files)
+        # The donor's set predates this asmdef, so it never names assemblies that are new
+        # too (a new editor asm on a new runtime asm, two lanes' branches merged): add the
+        # asmdef's own references, which dependency_waves builds first and add() redirects
+        # to this run's fresh output.
+        extra = [r for r in own_refs.get(name, []) if r not in synth.project_refs and r != name]
+        synth.project_refs = synth.project_refs + extra
         assemblies.append(synth)
         by_name[name] = synth
         notes.append(
             f"{name}: no csproj yet (new .asmdef?) — compiled with {donor.name}'s "
             "reference set, which is a superset and may hide a missing asmdef reference"
+            + (f"; plus its own references {', '.join(extra)}" if extra else "")
         )
 
     return assemblies, notes
@@ -305,6 +324,49 @@ def _read_json(path: Path) -> dict:
 
 def _skip_dir(name: str) -> bool:
     return name.startswith(".") or name.endswith("~") or name.lower() == "cvs"
+
+
+def _asmdef_references(project: Path, names: list[str]) -> dict[str, list[str]]:
+    """The `references` of the named .asmdefs under Assets/ and Packages/, as assembly names.
+    GUID: references resolve through .asmdef.meta files; Library/PackageCache is walked only
+    when one is still unresolved (as discover_sources does for .asmref)."""
+    wanted = set(names)
+    raw: dict[str, list[str]] = {}
+    guid_to_name: dict[str, str] = {}
+
+    def scan(root: Path, collect: bool) -> None:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
+            for fn in filenames:
+                if not fn.endswith(".asmdef"):
+                    continue
+                path = Path(dirpath) / fn
+                data = _read_json(path)
+                name = data.get("name") or path.stem
+                meta = path.with_name(fn + ".meta")
+                if meta.is_file():
+                    m = re.search(r"guid:\s*([0-9a-f]{32})", meta.read_text(encoding="utf-8", errors="replace"))
+                    if m:
+                        guid_to_name[m.group(1)] = name
+                if collect and name in wanted:
+                    raw[name] = [r for r in data.get("references") or [] if isinstance(r, str)]
+
+    for root_name in ("Assets", "Packages"):
+        if (project / root_name).is_dir():
+            scan(project / root_name, True)
+    if any(r.startswith("GUID:") and r[5:] not in guid_to_name for refs in raw.values() for r in refs):
+        cache = project / "Library" / "PackageCache"
+        if cache.is_dir():
+            scan(cache, False)
+    out: dict[str, list[str]] = {}
+    for name, refs in raw.items():
+        resolved = []
+        for r in refs:
+            n = guid_to_name.get(r[5:]) if r.startswith("GUID:") else r
+            if n and n not in resolved:
+                resolved.append(n)
+        out[name] = resolved
+    return out
 
 
 def discover_sources(project: Path, roots: list[str]) -> tuple[dict[str, list[Path]], list[str]]:
