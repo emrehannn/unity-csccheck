@@ -251,6 +251,15 @@ def merge_discovered(assemblies: list[Assembly], project: Path) -> tuple[list[As
     new_names = [n for n in discovered if n not in by_name]
     own_refs = _asmdef_references(project, list(discovered))
 
+    # The same staleness for the unsafe flag: an .asmdef that turned allowUnsafeCode on since Unity's last
+    # compile (a cherry-pick, a merge) still has "-unsafe-" in its csproj. The .asmdef wins.
+    unsafe_flags = _asmdef_unsafe(project, [a.name for a in assemblies if a.source_scope() != "cache"])
+    for asm in assemblies:
+        flag = unsafe_flags.get(asm.name)
+        if flag is not None and flag != asm.unsafe:
+            asm.unsafe = flag
+            notes.append(f"{asm.name}: allowUnsafeCode={str(flag).lower()} in its .asmdef, csproj not regenerated yet")
+
     # A csproj is regenerated only when Unity compiles; an .asmdef edited since (an overlay, a merge)
     # may name assemblies the csproj does not. Add them: the .asmdef is what Unity will compile with.
     for asm in assemblies:
@@ -279,14 +288,26 @@ def merge_discovered(assemblies: list[Assembly], project: Path) -> tuple[list[As
         # too (a new editor asm on a new runtime asm, two lanes' branches merged): add the
         # asmdef's own references, which dependency_waves builds first and add() redirects
         # to this run's fresh output.
-        extra = [r for r in own_refs.get(name, []) if r not in synth.project_refs and r != name]
-        synth.project_refs = synth.project_refs + extra
+        # Keep only what Unity will give this asmdef: engine and BCL references, precompiled
+        # package plugins, and the assemblies its own .asmdef names. The donor's other script
+        # assemblies (Assembly-CSharp, every package asm) are a superset: with them a missing
+        # asmdef reference compiled "ok" here and failed in Unity (board #330).
+        own = [r for r in own_refs.get(name, []) if r != name]
+        if name in own_refs:
+            synth.project_refs = list(own)
+            synth.hint_paths = [
+                h for h in synth.hint_paths
+                if "Library/ScriptAssemblies" not in h.replace("\\", "/") or Path(h).stem in own
+            ]
+            extra = [r for r in own if r not in donor.project_refs]
+        else:
+            extra = []
         assemblies.append(synth)
         by_name[name] = synth
         notes.append(
-            f"{name}: no csproj yet (new .asmdef?) — compiled with {donor.name}'s "
-            "reference set, which is a superset and may hide a missing asmdef reference"
-            + (f"; plus its own references {', '.join(extra)}" if extra else "")
+            f"{name}: no csproj yet (new .asmdef) — compiled with its own .asmdef references"
+            + (f" ({', '.join(own)})" if own else " (none)")
+            + f" plus {donor.name}'s engine references"
         )
 
     return assemblies, notes
@@ -324,6 +345,24 @@ def _read_json(path: Path) -> dict:
 
 def _skip_dir(name: str) -> bool:
     return name.startswith(".") or name.endswith("~") or name.lower() == "cvs"
+
+
+def _asmdef_unsafe(project: Path, names: list[str]) -> dict[str, bool]:
+    """`allowUnsafeCode` of the named .asmdefs under Assets/ and Packages/ (what Unity will compile with,
+    even when the csproj predates the edit)."""
+    wanted, found = set(names), {}
+    for root in (project / "Assets", project / "Packages"):
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
+            for fn in filenames:
+                if fn.endswith(".asmdef"):
+                    data = _read_json(Path(dirpath) / fn)
+                    name = data.get("name") or Path(fn).stem
+                    if name in wanted:
+                        found[name] = bool(data.get("allowUnsafeCode"))
+    return found
 
 
 def _asmdef_references(project: Path, names: list[str]) -> dict[str, list[str]]:
