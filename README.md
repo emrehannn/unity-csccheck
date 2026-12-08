@@ -52,6 +52,7 @@ unity-csccheck . --log /scratch/cs.log      # full output, every warning, to a f
 unity-csccheck . --list                     # what would be compiled, and from where
 unity-csccheck . --scope all                # include Library/PackageCache assemblies
 unity-csccheck . --drop-ref Game=Unity.InputSystem  # as if that reference were removed from the .asmdef
+unity-csccheck . --keep-out /scratch/dlls          # keep the compiled DLLs (e.g. for a Burst check)
 unity-csccheck . -q                         # failures and summary only
 UNITY_ROOT=/path/to/Editor unity-csccheck . # override the editor location
 ```

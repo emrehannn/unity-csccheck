@@ -1190,6 +1190,8 @@ exit: 0 clean · 1 compile errors · 2 setup problem
                     help="which assemblies to compile by default: assets = sources under "
                          "Assets/ (default); project = also embedded Packages/; all = also "
                          "Library/PackageCache/")
+    ap.add_argument("--keep-out", metavar="DIR",
+                    help="copy the compiled assemblies to DIR (outside the project), e.g. to run a Burst check on them")
     ap.add_argument("--drop-ref", action="append", default=[], metavar="NAME=REF",
                     help="compile assembly NAME without its reference REF (an assembly name or GUID:x), "
                          "as after removing REF from NAME's .asmdef (repeatable)")
@@ -1396,6 +1398,10 @@ exit: 0 clean · 1 compile errors · 2 setup problem
                     if r.ok:
                         built.add(r.asm.name)
     finally:
+        if args.keep_out:
+            keep = Path(args.keep_out); keep.mkdir(parents=True, exist_ok=True)
+            for d in outdir.glob("*.dll"):
+                shutil.copy2(d, keep / d.name)
         shutil.rmtree(outdir, ignore_errors=True)
 
     wall = time.perf_counter() - t0
